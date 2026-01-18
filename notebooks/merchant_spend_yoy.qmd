@@ -1,0 +1,184 @@
+---
+title: "Monitoring Spend YoY: Synthetic Merchant Data"
+format:
+  html:
+    theme: flatly
+    toc: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r setup}
+library(tidyverse)
+library(lubridate)
+library(scales)
+
+spend <- read_csv("../data/merchant_spend.csv", show_col_types = FALSE) |>
+  mutate(week_start = as_date(week_start))
+```
+
+## Data Overview
+
+```{r}
+glimpse(spend)
+```
+
+Flagged issues present in the panel:
+
+```{r}
+spend |>
+  filter(!is.na(issue_notes)) |>
+  count(issue_notes, sort = TRUE)
+```
+
+## Sector-Level Spend YoY
+
+YoY is calculated by pairing like-for-like weeks across years.
+
+```{r}
+sector_week <- spend |>
+  group_by(sector_reported, year, week_index) |>
+  summarise(spend_usd = sum(spend_usd), .groups = "drop")
+
+yoy_sector <- sector_week |>
+  pivot_wider(names_from = year, values_from = spend_usd) |>
+  mutate(yoy = (`2024` - `2023`) / `2023`)
+
+yoy_sector |>
+  ggplot(aes(week_index, yoy, color = sector_reported)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_line(size = 1) +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  labs(
+    title = "Sector Spend YoY (reported classifications)",
+    x = "Week",
+    y = "YoY change",
+    color = "Sector"
+  )
+```
+
+## Top Movers by Aggregate Merchant (Week 12 example)
+
+Week 12 highlights the impact of reclassifications and outliers.
+
+```{r}
+agg_week <- spend |>
+  filter(week_index == 12) |>
+  group_by(sector_reported, aggregate_reported, year) |>
+  summarise(spend_usd = sum(spend_usd), .groups = "drop") |>
+  pivot_wider(names_from = year, values_from = spend_usd) |>
+  mutate(
+    yoy = (`2024` - `2023`) / `2023`,
+    change_usd = `2024` - `2023`
+  ) |>
+  arrange(yoy)
+
+losses <- agg_week |>
+  group_by(sector_reported) |>
+  slice_min(order_by = yoy, n = 10, with_ties = FALSE) |>
+  ungroup()
+
+gains <- agg_week |>
+  group_by(sector_reported) |>
+  slice_max(order_by = yoy, n = 10, with_ties = FALSE) |>
+  ungroup()
+
+bind_rows(
+  losses |> mutate(direction = "Losses"),
+  gains |> mutate(direction = "Gains")
+) |>
+  select(direction, sector_reported, aggregate_reported, yoy, change_usd) |>
+  arrange(direction, sector_reported, yoy) |>
+  mutate(yoy = percent(yoy, accuracy = 0.1),
+         change_usd = dollar(change_usd)) |>
+  knitr::kable()
+```
+
+## Issue Drill-Downs
+
+### Aggregate reclassification: Urban Bites
+
+```{r}
+spend |>
+  filter(aggregate_original == "Urban Bites", year == 2024, week_index >= 7) |>
+  count(week_index, sector_reported, name = "locations") |>
+  ggplot(aes(week_index, locations, fill = sector_reported)) +
+  geom_col(position = "stack") +
+  labs(
+    title = "Urban Bites reclassified to Grocery starting week 9",
+    x = "Week",
+    y = "Location count (reported sector)",
+    fill = "Sector"
+  )
+```
+
+### Location move: Bay City Grocers L2 ➜ Green Spoon
+
+```{r}
+spend |>
+  filter(location_id == "AG06-L2") |>
+  transmute(week_index, year, aggregate_reported, sector_reported, spend_usd) |>
+  arrange(year, week_index) |>
+  head(20)
+```
+
+### Outlier spike: QuickChow L1
+
+```{r}
+spend |>
+  filter(location_id == "AG02-L1", year == 2024, week_index %in% 6:10) |>
+  ggplot(aes(week_index, spend_usd)) +
+  geom_line(color = "#E4572E", linewidth = 1) +
+  geom_point(color = "#E4572E", size = 2) +
+  labs(
+    title = "Outlier spike at QuickChow L1 (week 8, 2024)",
+    x = "Week",
+    y = "Spend USD"
+  )
+```
+
+### Missing week: Prairie Foods L3
+
+```{r}
+spend |>
+  filter(location_id == "AG08-L3", year == 2024, week_index %in% 4:8) |>
+  complete(week_index = 4:8) |>
+  ggplot(aes(week_index, spend_usd)) +
+  geom_line(linewidth = 1, color = "#4C78A8") +
+  geom_point(size = 2, color = "#4C78A8") +
+  labs(
+    title = "Gap in reporting (week 6 missing)",
+    x = "Week",
+    y = "Spend USD"
+  )
+```
+
+## What-If: Excluding Flagged Issues
+
+```{r}
+calc_yoy <- function(df) {
+  df |>
+    group_by(sector_reported, year, week_index) |>
+    summarise(spend_usd = sum(spend_usd), .groups = "drop") |>
+    pivot_wider(names_from = year, values_from = spend_usd) |>
+    mutate(yoy = (`2024` - `2023`) / `2023`)
+}
+
+yoy_all <- calc_yoy(spend) |> mutate(view = "Reported")
+yoy_clean <- calc_yoy(spend |> filter(is.na(issue_notes))) |>
+  mutate(view = "Exclude flagged issues")
+
+bind_rows(yoy_all, yoy_clean) |>
+  ggplot(aes(week_index, yoy, color = view)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_line(size = 1) +
+  facet_wrap(~sector_reported, ncol = 1) +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  labs(
+    title = "Sensitivity of Spend YoY to issue exclusions",
+    x = "Week",
+    y = "YoY change",
+    color = NULL
+  )
+```
